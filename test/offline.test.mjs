@@ -4,6 +4,7 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import {
     openApp, openServedApp, selectedCases, caseCellIds, brokenImages, isValidScramble,
@@ -192,9 +193,15 @@ test('a versioned asset is never asked for again, a picture is repaired', async 
         const firstAsk = await app.page.evaluate(() => fetch('pic/31.svg').then(r => r.text()));
         assert.ok(!firstAsk.includes(SERVED), 'a picture waited on the network for the cache to be filled');
 
-        await app.page.waitForFunction(marker => fetch('pic/31.svg')
-            .then(r => r.text())
-            .then(text => text.includes(marker)), SERVED, { timeout: 10000 });
+        // Polled by hand — waitForFunction would take the probe's Promise for a truthy
+        // answer and pass before anything was checked.
+        let repaired = false;
+        for (let i = 0; i < 40 && !repaired; i++) {
+            repaired = await app.page.evaluate(() => fetch('pic/31.svg').then(r => r.text()))
+                .then(text => text.includes(SERVED));
+            if (!repaired) await app.page.waitForTimeout(250);
+        }
+        assert.ok(repaired, 'the picture never came back repaired');
         assert.ok(app.server.hits('pic/31.svg') > 0,
             'the cache never went to the origin for a picture that had changed under it');
 
@@ -205,6 +212,59 @@ test('a versioned asset is never asked for again, a picture is repaired', async 
             'a versioned asset came back as the served copy: a ?vN URL cannot mean different bytes, so asking about it again only costs the visitor a round trip');
         assert.equal(app.server.hits('scripts/timer.js'), 0,
             `scripts/timer.js was asked of the origin ${app.server.hits('scripts/timer.js')} times in three loads`);
+    } finally { await app.close(); }
+});
+
+// The slow twin of the offline tests below: the origin still answers, but late — later
+// than a visitor should ever wait. A weak-signal launch must not hold the screen for it:
+// the cached document opens, and the slow one lands in the cache behind the visitor's
+// back, so the next launch is the new version. service-worker.js's NAV_TIMEOUT_MS is the
+// deadline between the two.
+const SLOW_MARKER = 'slow-network-7f3a';
+
+test('a slow network opens the cached app and repairs the cache behind the visitor', async () => {
+    const app = await openServedApp({ prefix: '/oll/' });
+    try {
+        const worker = await waitForWorker(app.page);
+        assert.ok(worker.active, whyNoWorker(worker));
+        await app.page.reload(); // under the worker's control from here
+
+        // The origin's answer, marked so the test can tell which copy replied. Only the
+        // title changes: the marked document must stay a working app, because the launch
+        // it replaces has to be the real one too.
+        const disk = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+        const fresh = disk.replace('<title>OLL trainer</title>', `<title>OLL trainer ${SLOW_MARKER}</title>`);
+        assert.notEqual(fresh, disk, 'the entry point no longer carries the title this test marks');
+        app.server.override('index.html', fresh);
+        app.server.slow('index.html', 4500); // later than service-worker.js's NAV_TIMEOUT_MS
+        app.server.resetHits();
+
+        await app.page.reload();
+        // The launch answered from the cache while the network was still late: the app
+        // opened, on the old copy — the slow one was never given the wait.
+        assert.equal(await app.page.title(), 'OLL trainer',
+            'the launch waited on the slow network instead of opening from cache');
+        assert.ok(app.server.hits('index.html') > 0,
+            'the worker never asked the network for the document — network-first was skipped, not deadline-bound');
+
+        // Wait for the repair to land before the next launch. The proof stays below:
+        // what a visitor sees, not what the cache holds.
+        for (let i = 0; i < 100; i++) {
+            const repaired = await app.page.evaluate(async ([url, marker]) => {
+                const held = await caches.match(url);
+                return !!held && (await held.text()).includes(marker);
+            }, [app.server.url, SLOW_MARKER]);
+            if (repaired) break;
+            await app.page.waitForTimeout(250);
+        }
+
+        // The payoff: the next launch, still on the slow network, opens the new version.
+        await app.page.reload();
+        assert.equal(await app.page.title(), `OLL trainer ${SLOW_MARKER}`,
+            'the launch after the repair still opened the old copy');
+        assert.deepEqual(await caseCellIds(app.page).then(ids => ids.length), 57,
+            'the repaired document did not render the Selection grid');
+        assert.deepEqual(app.errors, [], app.errors.join('; '));
     } finally { await app.close(); }
 });
 

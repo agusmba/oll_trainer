@@ -31,6 +31,12 @@ const ENTRY = 'index.html';
 // this pattern matched against the app's real URLs rather than a guessed one.
 const VERSIONED_RE = /[?&]v\d+/;
 
+// How long a navigation may wait on the network before the cached entry point answers
+// instead. A healthy Pages load is well under a second, so this only ever fires where the
+// signal is too weak to be worth the wait: the launch opens from cache, and the fresh
+// document is fetched behind the visitor's back for the next launch.
+const NAV_TIMEOUT_MS = 3000;
+
 const PRECACHE_URLS = [
     "index.html",
     "manifest.json",
@@ -136,8 +142,10 @@ self.addEventListener('fetch', event => {
 
     if (request.mode === 'navigate') {
         // The one request that has to reach Pages when Pages is there — offline, the cached
-        // entry point is what an installed app opens on.
-        event.respondWith(fromNetworkFirst(request));
+        // entry point is what an installed app opens on. A network that does not answer in
+        // time gets the same cached answer, with the fresh document fetched behind the
+        // visitor's back for the next launch.
+        event.respondWith(fromNetworkFirst(request, event));
     } else if (VERSIONED_RE.test(url.search)) {
         event.respondWith(fromCacheForever(request));
     } else {
@@ -164,16 +172,29 @@ async function fromCacheForever(request) {
     return fresh;
 }
 
-async function fromNetworkFirst(request) {
+/// Network-first with a deadline: the fresh document — headers and body — when the
+/// network delivers within NAV_TIMEOUT_MS, the cached one when it does not. Offline or
+/// slow, the visitor opens now instead of watching a spinner, and a background revalidate
+/// repairs the cache, so a slow launch is stale for one visit, never for the next.
+async function fromNetworkFirst(request, event) {
     const cache = await caches.open(CACHE);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), NAV_TIMEOUT_MS);
+    let fresh;
     try {
-        const fresh = await fetch(request);
-        hold(cache, request, fresh);
-        return fresh;
+        const response = await fetch(request, { signal: controller.signal });
+        // Buffered inside the same deadline: a trickling body must not outwait the abort.
+        fresh = new Response(await response.arrayBuffer(), response);
     } catch {
-        // Nothing to reach: an offline start, or an origin that stopped answering.
+        // Nothing to reach, or nothing reachable in time: open from the cache, and let
+        // waitUntil keep the worker alive for the repair that follows.
+        event.waitUntil(revalidate(request));
         return await cache.match(request) ?? await cache.match(ENTRY) ?? Response.error();
+    } finally {
+        clearTimeout(timer);
     }
+    hold(cache, request, fresh);
+    return fresh;
 }
 
 /// Goes to the network without waiting to be asked, so the visitor never blocks on it. A
